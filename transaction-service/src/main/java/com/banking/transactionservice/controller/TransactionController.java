@@ -20,12 +20,13 @@ public class TransactionController {
 
     private final TransactionService transactionService;
 
-    // Transfer money between accounts
+    // Transfer money between accounts (supports Idempotency-Key)
     @PostMapping("/transfer")
     public ResponseEntity<TransactionResponse> transfer(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @Valid @RequestBody TransferRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(transactionService.transfer(request));
+                .body(transactionService.transfer(request, idempotencyKey));
     }
 
     // Get transaction by ID

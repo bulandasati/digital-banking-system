@@ -23,7 +23,7 @@ public class CorsConfig {
         corsConfig.setAllowedOriginPatterns(origins);
         corsConfig.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"));
         corsConfig.setAllowedHeaders(Arrays.asList("*"));
-        corsConfig.setExposedHeaders(Arrays.asList("Authorization", "Link", "X-Total-Count", "Set-Cookie"));
+        corsConfig.setExposedHeaders(Arrays.asList("Authorization", "Link", "X-Total-Count", "Set-Cookie", "Idempotency-Key"));
         corsConfig.setAllowCredentials(true);
 
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();

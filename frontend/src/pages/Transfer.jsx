@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import axiosClient from '../api/axiosClient';
 import { Send, CheckCircle2, AlertCircle, ArrowRight, ShieldCheck, Copy, Check, FileText } from 'lucide-react';
 import { toast } from 'react-toastify';
@@ -10,11 +10,20 @@ import Select from '../components/ui/Select';
 import Badge from '../components/ui/Badge';
 import { formatDateTime } from '../utils/formatters';
 
+const generateIdempotencyKey = () => {
+  return typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : 'idemp-' + Date.now() + '-' + Math.random().toString(36).substring(2, 11);
+};
+
 const Transfer = () => {
   const [accounts, setAccounts] = useState([]);
   const [loadingAccounts, setLoadingAccounts] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [step, setStep] = useState(1); // 1: Form, 2: OTP Modal (if flagged), 3: Success Receipt
+
+  // Generate idempotency key once for this transfer session
+  const idempotencyKeyRef = useRef(generateIdempotencyKey());
 
   const [formData, setFormData] = useState({
     senderAccountNumber: '',
@@ -72,6 +81,8 @@ const Transfer = () => {
 
   const handleChange = (e) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
+    // If user modifies any field (e.g. changes amount), generate a fresh idempotency key for the new intent
+    idempotencyKeyRef.current = generateIdempotencyKey();
   };
 
   const handleInitiateTransfer = async (e) => {
@@ -100,7 +111,11 @@ const Transfer = () => {
         description: formData.description || 'Instant Transfer'
       };
 
-      const res = await axiosClient.post('/api/v1/transactions/transfer', payload);
+      const res = await axiosClient.post('/api/v1/transactions/transfer', payload, {
+        headers: {
+          'Idempotency-Key': idempotencyKeyRef.current
+        }
+      });
       let txData = res.data;
 
       // Poll up to 8 times (500ms interval = up to 4s) to wait for Kafka fraud-check resolution
@@ -190,6 +205,7 @@ const Transfer = () => {
     setStep(1);
     setOtp('');
     setReceipt(null);
+    idempotencyKeyRef.current = generateIdempotencyKey();
     setFormData({
       senderAccountNumber: accounts[0]?.accountNumber || '',
       receiverAccountNumber: '',

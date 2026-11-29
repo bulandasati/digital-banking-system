@@ -41,11 +41,52 @@ public class TransactionService {
     private static final String FRAUD_DETECTED_TOPIC = "fraud.detected";
 
     public TransactionResponse transfer(TransferRequest request) {
+        return transfer(request, null);
+    }
 
-        log.info("SAGA START - Transfer: {} -> {} amount: {}",
+    public TransactionResponse transfer(TransferRequest request, String idempotencyKey) {
+
+        // 1. Idempotency Check: Return existing transaction if already recorded
+        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+            java.util.Optional<Transaction> existingTx = transactionRepository.findByIdempotencyKey(idempotencyKey);
+            if (existingTx.isPresent()) {
+                Transaction tx = existingTx.get();
+                
+                // Payload Mismatch Check: Reject if amount or receiver account was modified
+                boolean amountChanged = tx.getAmount() != null && request.getAmount() != null 
+                        && tx.getAmount().compareTo(request.getAmount()) != 0;
+                boolean receiverChanged = tx.getReceiverAccountNumber() != null 
+                        && !tx.getReceiverAccountNumber().equals(request.getReceiverAccountNumber());
+
+                if (amountChanged || receiverChanged) {
+                    log.error("Idempotency conflict for key {}: Previously used for ₹{} to {}, requested ₹{} to {}",
+                            idempotencyKey, tx.getAmount(), tx.getReceiverAccountNumber(), request.getAmount(), request.getReceiverAccountNumber());
+                    throw new RuntimeException("Idempotency conflict: This key was previously used with different transfer parameters (Amount or Beneficiary).");
+                }
+
+                log.info("Idempotent request detected for key {}. Returning existing transaction: {} with status: {}",
+                        idempotencyKey, tx.getId(), tx.getStatus());
+                return mapToResponse(tx);
+            }
+
+            // 2. Distributed Lock: Guard against concurrent clicks within 60 seconds
+            String lockKey = "idempotency:lock:" + idempotencyKey;
+            Boolean isLockAcquired = redisTemplate.opsForValue().setIfAbsent(lockKey, "IN_PROGRESS", 60, java.util.concurrent.TimeUnit.SECONDS);
+            if (Boolean.FALSE.equals(isLockAcquired)) {
+                log.warn("Concurrent duplicate request detected for key: {}", idempotencyKey);
+                java.util.Optional<Transaction> inFlight = transactionRepository.findByIdempotencyKey(idempotencyKey);
+                if (inFlight.isPresent()) {
+                    return mapToResponse(inFlight.get());
+                }
+                throw new RuntimeException("A transfer with this Idempotency-Key is currently being processed. Please wait.");
+            }
+        }
+
+        log.info("SAGA START - Transfer: {} -> {} amount: {} (IdempotencyKey: {})",
                 request.getSenderAccountNumber(),
                 request.getReceiverAccountNumber(),
-                request.getAmount());
+                request.getAmount(),
+                idempotencyKey);
 
         // SAGA STEP 1: Deduct from sender
         try {
@@ -53,6 +94,9 @@ public class TransactionService {
                     request.getSenderAccountNumber(),
                     request.getAmount());
         } catch (feign.FeignException e) {
+            if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+                redisTemplate.delete("idempotency:lock:" + idempotencyKey);
+            }
             log.error("Failed to deduct balance from account {}: {}", request.getSenderAccountNumber(), e.getMessage());
             String responseBody = e.contentUTF8();
             String errorMsg = "Transfer failed";
@@ -67,6 +111,7 @@ public class TransactionService {
         }
 
         Transaction transaction = new Transaction();
+        transaction.setIdempotencyKey(idempotencyKey != null && !idempotencyKey.isBlank() ? idempotencyKey : null);
         transaction.setSenderAccountNumber(request.getSenderAccountNumber());
         transaction.setReceiverAccountNumber(request.getReceiverAccountNumber());
         transaction.setAmount(request.getAmount());
@@ -75,7 +120,19 @@ public class TransactionService {
         transaction.setDescription(request.getDescription());
         transaction.setReferenceNumber(UUID.randomUUID().toString());
 
-        Transaction savedTransaction = transactionRepository.save(transaction);
+        Transaction savedTransaction;
+        try {
+            savedTransaction = transactionRepository.save(transaction);
+        } catch (org.springframework.dao.DataIntegrityViolationException e) {
+            log.warn("DB Unique Constraint prevented duplicate transaction for key: {}. Fetching existing record.", idempotencyKey);
+            // Re-credit the deducted amount since the duplicate row was rejected
+            try {
+                accountServiceClient.creditBalance(request.getSenderAccountNumber(), request.getAmount());
+            } catch (Exception ex) {
+                log.error("Failed to compensate balance on duplicate insert: {}", ex.getMessage());
+            }
+            return mapToResponse(transactionRepository.findByIdempotencyKey(idempotencyKey).orElseThrow());
+        }
         log.info("Transaction saved as PROCESSING: {}", savedTransaction.getId());
 
         // SAGA STEP - 2: Publish for fraud check
@@ -370,6 +427,7 @@ public class TransactionService {
         response.setStatus(transaction.getStatus() != null ? transaction.getStatus() : TransactionStatus.PROCESSING);
         response.setDescription(transaction.getDescription() != null ? transaction.getDescription() : "");
         response.setReferenceNumber(transaction.getReferenceNumber() != null ? transaction.getReferenceNumber() : "");
+        response.setIdempotencyKey(transaction.getIdempotencyKey());
         response.setFailureReason(transaction.getFailureReason());
         response.setCreatedAt(transaction.getCreatedAt() != null ? transaction.getCreatedAt() : LocalDateTime.now());
         response.setCompletedAt(transaction.getCompletedAt());

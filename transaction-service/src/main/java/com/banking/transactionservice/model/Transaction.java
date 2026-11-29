@@ -41,6 +41,9 @@ public class Transaction {
     private String failureReason;
     private String referenceNumber;
 
+    @Column(name = "idempotency_key", unique = true, length = 64)
+    private String idempotencyKey;
+
     @CreationTimestamp
     private LocalDateTime createdAt;
 
